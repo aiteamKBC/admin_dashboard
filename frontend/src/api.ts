@@ -62,7 +62,7 @@ const API_BASE_URL = "/api";
 const API_KEY =
   "1d1296c572361241a2935363bac9aee3e6054252a24b9de076485d2c58829b21";
 
-const CACHE_KEY = "kbc_coaches_analytics_learners_v1";
+const CACHE_KEY = "kbc_coaches_analytics_active_programme_v5";
 const cacheKey = () => `${CACHE_KEY}:${localStorage.getItem("role")}:${localStorage.getItem("email") || localStorage.getItem("username")}`;
 const CACHE_TTL = 2 * 60 * 60 * 1000; // 2 hours
 

@@ -355,6 +355,7 @@ function makeInitialTicketForm(): SupportTicketFormState {
 const emptyDashboard: CoachWellbeingResponse = {
   summary: {
     caseload: 0,
+    activeLearners: 0,
     atRisk: 0,
     greenRisk: 0,
     nonResponders: 0,
@@ -6618,10 +6619,12 @@ function TicketPageContentSkeleton({ title }: { title: string }) {
 function DashboardTicketsTable({
   tickets,
   loading,
+  loadError,
   onView,
 }: {
   tickets: SupportTicketRow[];
   loading: boolean;
+  loadError?: string;
   onView: (ticket: SupportTicketRow) => void;
 }) {
   type DashboardTicketSortKey = "ticket" | "learner" | "type" | "risk" | "created" | "status" | "owner" | "days";
@@ -6679,7 +6682,7 @@ function DashboardTicketsTable({
             ) : sortedTickets.length === 0 ? (
               <tr>
                 <td colSpan={9} className="px-5 py-8 text-center text-sm text-slate-500">
-                  No tickets found
+                  {loadError ? "Tickets could not be loaded. Please retry using the button above." : "No tickets found"}
                 </td>
               </tr>
             ) : (
@@ -6742,6 +6745,7 @@ function DashboardTicketOverview({
   tickets,
   learners,
   loading,
+  ticketLoadError,
   onView,
   onCreateFollowUp,
   onViewLearnerTickets,
@@ -6757,6 +6761,7 @@ function DashboardTicketOverview({
   tickets: SupportTicketRow[];
   learners: TicketableLearnerRow[];
   loading: boolean;
+  ticketLoadError?: string;
   onView: (ticket: SupportTicketRow) => void;
   onCreateFollowUp: (row: TicketableLearnerRow) => void;
   onViewLearnerTickets: (row: TicketableLearnerRow) => void;
@@ -6869,6 +6874,7 @@ function DashboardTicketOverview({
           <DashboardTicketsTable
             tickets={tickets}
             loading={loading}
+            loadError={ticketLoadError}
             onView={onView}
           />
         )}
@@ -6976,6 +6982,7 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
   const [activeViewHistory, setActiveViewHistory] = useState<WellbeingActiveView[]>([]);
   const [ticketsLoading, setTicketsLoading] = useState(false);
   const [ticketsLoadError, setTicketsLoadError] = useState("");
+  const [ticketsReloadKey, setTicketsReloadKey] = useState(0);
   const [ticketsData, setTicketsData] = useState<SupportTicketsResponse | null>(null);
   const [ticketsSearch, setTicketsSearch] = useState("");
   const [viewTicket, setViewTicket] = useState<SupportTicketRow | null>(null);
@@ -6999,9 +7006,9 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
 
     let mounted = true;
 
-    async function loadCoachOptions(background = false) {
+    async function loadCoachOptions() {
       try {
-        if (!background) setOptionsLoading(true);
+        setOptionsLoading(true);
 
         const res = await getCoachOptions();
         if (!mounted) return;
@@ -7043,16 +7050,8 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
     }
 
     loadCoachOptions();
-    const refreshOptions = () => {
-      if (document.visibilityState !== "hidden") void loadCoachOptions(true);
-    };
-    const timer = window.setInterval(refreshOptions, 60_000);
-    window.addEventListener("focus", refreshOptions);
-
     return () => {
       mounted = false;
-      window.clearInterval(timer);
-      window.removeEventListener("focus", refreshOptions);
     };
   }, [role]);
 
@@ -7132,7 +7131,7 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
         if (!mounted) return;
         console.error("support tickets load error", err);
         setTicketsLoadError(err?.message || "Failed to load tickets");
-        setTicketsData({ summary: { total: 0, open: 0, redRisk: 0, escalated: 0, closed: 0, avgCloseDays: null, avgCloseDelta: null }, tickets: [] });
+        setTicketsData(null);
       } finally {
         if (mounted) setTicketsLoading(false);
       }
@@ -7143,7 +7142,7 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
     return () => {
       mounted = false;
     };
-  }, [activeView, role, selectedCoachEmail]);
+  }, [activeView, role, selectedCoachEmail, ticketsReloadKey]);
 
   async function handleCreateTicketFromManagement(learnerId: string | number, form: SupportTicketFormState) {
     try {
@@ -7613,7 +7612,8 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
   const surveyResponsePct = useMemo(() => {
     const summaryCaseload = Number(data?.summary?.caseload ?? NaN);
     const summaryResponded = Number(data?.summary?.surveyResponded ?? NaN);
-    if (!hasCoachScope && Number.isFinite(summaryCaseload) && summaryCaseload > 0 && Number.isFinite(summaryResponded)) {
+    if (Number.isFinite(summaryCaseload) && Number.isFinite(summaryResponded)) {
+      if (summaryCaseload <= 0) return 0;
       return Math.round((summaryResponded / summaryCaseload) * 100);
     }
     const learners = scopedLearners;
@@ -7624,7 +7624,7 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
   }, [scopedLearners, data?.summary, hasCoachScope]);
 
   const avgWellbeing = useMemo(() => {
-    if (!hasCoachScope && data?.summary?.avgWellbeing != null) return data.summary.avgWellbeing;
+    if (data?.summary?.avgWellbeing != null) return data.summary.avgWellbeing;
     const learners = scopedLearners;
     const scores = learners
       .filter((l) => (l.surveyResponses?.length ?? 0) > 0)
@@ -7663,13 +7663,18 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
   }, [scopedLearners, scopedTicketRows, search]);
 
   const dashboardTotalTicketStatusCounts = useMemo<Record<TicketStatusGroup, number>>(() => {
+    if (!ticketsData) return {
+      all: scopedLearners.length,
+      open: scopedLearners.reduce((total, row) => total + Number(row.openTicketCount || 0), 0),
+      closed: scopedLearners.reduce((total, row) => total + Number(row.closedTicketCount || 0), 0),
+    };
     const closed = scopedTicketRows.filter((ticket) => !isActiveTicketStatus(ticket.status)).length;
     return {
       all: scopedLearners.length,
       open: scopedTicketRows.length - closed,
       closed,
     };
-  }, [scopedLearners.length, scopedTicketRows]);
+  }, [scopedLearners, scopedTicketRows, ticketsData]);
 
   const dashboardTicketSearchRows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -7678,13 +7683,14 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
   }, [scopedTicketRows, search]);
 
   const dashboardTicketStatusCounts = useMemo<Record<TicketStatusGroup, number>>(() => {
+    if (!ticketsData && !search.trim()) return dashboardTotalTicketStatusCounts;
     const closed = dashboardTicketSearchRows.filter((ticket) => !isActiveTicketStatus(ticket.status)).length;
     return {
       all: dashboardLearnerSearchRows.length,
       open: dashboardTicketSearchRows.length - closed,
       closed,
     };
-  }, [dashboardLearnerSearchRows.length, dashboardTicketSearchRows]);
+  }, [dashboardLearnerSearchRows.length, dashboardTicketSearchRows, ticketsData, search, dashboardTotalTicketStatusCounts]);
 
   const dashboardTicketStatusRows = useMemo(() => {
     if (dashboardTicketStatusGroup === "all") return dashboardTicketSearchRows;
@@ -7938,7 +7944,7 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
   }
 
   const dashboardRefreshing = loading && Boolean(data);
-  const ticketOverviewRefreshing = dashboardRefreshing || (ticketsLoading && Boolean(ticketsData));
+  const ticketOverviewRefreshing = dashboardRefreshing || ticketsLoading;
   const coachHasNoAssignedLearners = role === "coach" && activeView === "dashboard" && scopedLearners.length === 0;
 
   return (
@@ -8047,12 +8053,12 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <StatCard
                 title="Active Learners"
-                value={dashboardSummary.caseload}
+                value={data?.summary.activeLearners ?? 0}
                 icon={<Users className="h-4 w-4" />}
                 valueColor="text-[#0F9B8E]"
                 iconBg="bg-[#E6F7F6]"
                 iconColor="text-[#0F9B8E]"
-                source="Learners whose Aptem Program-Status is Active."
+                source="Learners whose programme status is Active, excluding internal college accounts and designated test learners."
               />
               <StatCard
                 title="Survey Response"
@@ -8061,7 +8067,7 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
                 valueColor="text-[#0F9B8E]"
                 iconBg="bg-[#E6F7F6]"
                 iconColor="text-[#0F9B8E]"
-                source="Learners with wellbeing response data divided by active learners."
+                source="Active learners with wellbeing response data divided by active learners in the selected caseload."
               />
               <StatCard
                 title="Open Tickets"
@@ -8102,6 +8108,14 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
             </div>
           </div>
 
+          {ticketsLoadError && (
+            <div role="alert" className="mb-4 flex items-center justify-between gap-4 rounded-2xl border border-red-200 bg-red-50 px-5 py-3 text-sm text-red-700">
+              <span>Tickets could not be loaded: {ticketsLoadError}</span>
+              <button type="button" className="shrink-0 font-semibold underline" onClick={() => setTicketsReloadKey((key) => key + 1)}>
+                Retry tickets
+              </button>
+            </div>
+          )}
           <DashboardTicketOverview
             statusGroup={dashboardTicketStatusGroup}
             onStatusGroupChange={handleDashboardTicketStatusGroup}
@@ -8113,6 +8127,7 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
             tickets={dashboardTicketRows}
             learners={dashboardLearnerRows}
             loading={ticketOverviewRefreshing}
+            ticketLoadError={ticketsLoadError}
             onView={setViewTicket}
             onCreateFollowUp={handleCreateFollowUp}
             onViewLearnerTickets={handleViewLearnerTickets}
@@ -8344,8 +8359,11 @@ export default function CoachWellbeingPage({ setMobileOpen, isDesktop }: CoachWe
       ) : (
         <>
           {ticketsLoadError && (
-            <div className="mb-4 rounded-2xl border border-red-200 bg-red-50 px-5 py-3 text-sm text-red-700">
-              <span className="font-semibold">Error loading tickets:</span> {ticketsLoadError}
+            <div role="alert" className="mb-4 flex items-center justify-between gap-4 rounded-2xl border border-red-200 bg-red-50 px-5 py-3 text-sm text-red-700">
+              <span>Tickets could not be loaded: {ticketsLoadError}</span>
+              <button type="button" className="shrink-0 font-semibold underline" onClick={() => setTicketsReloadKey((key) => key + 1)}>
+                Retry tickets
+              </button>
             </div>
           )}
           <TicketsManagementView

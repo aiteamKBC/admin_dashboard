@@ -402,30 +402,6 @@ export default function AnalyticsMeetings({ onOpenSidebar }: { onOpenSidebar?: (
     loadAnalytics();
   }, [retryKey]);
 
-  // Pick up additions/transfers while the page is open and when returning to it.
-  useEffect(() => {
-    if (!coaches.length) return;
-    let cancelled = false;
-    let pending = false;
-    const refresh = async () => {
-      if (pending || document.visibilityState === "hidden") return;
-      pending = true;
-      try {
-        const updated = await refreshCoachesCaseloads(coaches);
-        if (!cancelled) { setCoaches(updated); setError(null); }
-      } catch {
-        if (!cancelled) setError("Student assignments could not be refreshed. Please retry.");
-      } finally { pending = false; }
-    };
-    const timer = window.setInterval(refresh, 60_000);
-    window.addEventListener("focus", refresh);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-      window.removeEventListener("focus", refresh);
-    };
-  }, [coaches]);
-
   // ---- Selected Coach ----
   const selectCoach = useCallback((coach: CoachAnalytics) => {
     const id = Number((coach as any).id ?? (coach as any).case_owner_id);

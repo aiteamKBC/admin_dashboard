@@ -99,6 +99,7 @@ export type CoachSuggestedActionItem = {
 export type CoachWellbeingResponse = {
   summary: {
     caseload: number;
+    activeLearners: number;
     atRisk: number;
     greenRisk: number;
     nonResponders: number;

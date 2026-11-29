@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from django.db import connections
+from django.db import connections, DatabaseError
 from tasks.current_caseload import read_roster
 from django.http import JsonResponse
 from django.views.decorators.cache import never_cache
@@ -82,17 +82,20 @@ def _coach_learner_scope(user) -> tuple[set[str], set[str]]:
     if not coach_email:
         return set(), set()
 
-    rows = read_roster(coach_email)
+    return _roster_scope(read_roster(coach_email))
+
+
+def _roster_scope(rows):
     emails = {_normalise_text(row["email"]) for row in rows if _normalise_text(row["email"])}
     names = {_normalise_text(row["full_name"]) for row in rows if _normalise_text(row["full_name"])}
     return emails, names
 
 
 def _learner_email_allowed(user, role: str, email: str) -> bool:
-    if role == "qa":
-        return True
-    allowed_emails, _allowed_names = _coach_learner_scope(user)
-    return _normalise_text(email) in allowed_emails
+    coach_email = _normalise_text(getattr(user, "email", "")) if role == "coach" else ""
+    if role not in {"qa", "coach"} or (role == "coach" and not coach_email):
+        return False
+    return bool(read_roster(coach_email, learner_email=email))
 
 
 def _as_json(value):
@@ -231,10 +234,22 @@ def _empty_dataset() -> dict:
 
 
 def build_learner_dataset(
-    allowed_emails: set[str] | None = None,
-    allowed_names: set[str] | None = None,
+    allowed_emails: set[str],
+    allowed_names: set[str],
 ) -> dict:
     dataset = _empty_dataset()
+    if not allowed_emails and not allowed_names:
+        return dataset
+
+    conditions, params = [], []
+    if allowed_emails:
+        placeholders = ", ".join(["%s"] * len(allowed_emails))
+        conditions.append(f"lower(trim(learner_email)) IN ({placeholders})")
+        params.extend(sorted(allowed_emails))
+    if allowed_names:
+        placeholders = ", ".join(["%s"] * len(allowed_names))
+        conditions.append(f"(coalesce(trim(learner_email), '') = '' AND lower(trim(learner_name)) IN ({placeholders}))")
+        params.extend(sorted(allowed_names))
 
     assessment_cols = list(COLUMN_TO_KEY.keys())
     col_select = ", ".join(assessment_cols + ["career_recommendations", "skills_to_develop"])
@@ -247,8 +262,9 @@ def build_learner_dataset(
                    "Reviewed" AS reviewed, "Status" AS status,
                    {col_select}
             FROM self_assessment_quiz_responses
+            WHERE {" OR ".join(conditions)}
             ORDER BY updated_at ASC NULLS FIRST
-            """
+            """, params,
         )
         columns = [col[0] for col in cursor.description]
         rows = [dict(zip(columns, record)) for record in cursor.fetchall()]
@@ -442,11 +458,12 @@ def learner_result_tickets(request):
     if error_response:
         return error_response
 
-    if scope["role"] == "qa":
-        return JsonResponse(build_learner_dataset())
-
-    allowed_emails, allowed_names = _coach_learner_scope(scope["user"])
-    return JsonResponse(build_learner_dataset(allowed_emails, allowed_names))
+    try:
+        allowed = (_roster_scope(read_roster()) if scope["role"] == "qa"
+                   else _coach_learner_scope(scope["user"]))
+        return JsonResponse(build_learner_dataset(*allowed))
+    except DatabaseError:
+        return JsonResponse({"detail": "Current learners are temporarily unavailable."}, status=503)
 
 
 @require_GET
@@ -464,7 +481,11 @@ def learner_history(request):
     scope, error_response = _request_profile(request)
     if error_response:
         return error_response
-    if not _learner_email_allowed(scope["user"], scope["role"], email):
+    try:
+        allowed = _learner_email_allowed(scope["user"], scope["role"], email)
+    except DatabaseError:
+        return JsonResponse({"detail": "Current learners are temporarily unavailable."}, status=503)
+    if not allowed:
         return JsonResponse({"detail": "You do not have access to this learner."}, status=403)
 
     assessment_cols = list(COLUMN_TO_KEY.keys())
@@ -527,7 +548,11 @@ def update_learner_review(request):
     scope, error_response = _request_profile(request)
     if error_response:
         return error_response
-    if not _learner_email_allowed(scope["user"], scope["role"], email):
+    try:
+        allowed = _learner_email_allowed(scope["user"], scope["role"], email)
+    except DatabaseError:
+        return JsonResponse({"detail": "Current learners are temporarily unavailable."}, status=503)
+    if not allowed:
         return JsonResponse({"detail": "You do not have access to this learner."}, status=403)
 
     sets, params = [], []

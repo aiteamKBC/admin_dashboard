@@ -9,6 +9,7 @@ from django.db import connections, DatabaseError
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from tasks.current_caseload import read_roster
 
 from .models import Profile
 
@@ -95,16 +96,10 @@ def coach_caseloads(request):
     if "learners" not in settings.DATABASES:
         return Response({"detail": "Learner database is not configured."}, status=503)
     try:
-        with connections["learners"].cursor() as cursor:
-            sql = '''SELECT id, full_name, email, coach_name, coach_email, aptem_id
-                     FROM "Learner"."learners"'''
-            params = []
-            if role == "coach":
-                sql += " WHERE lower(trim(coach_email)) = %s"
-                params.append(normalise(request.user.email))
-            cursor.execute(sql + " ORDER BY full_name, id", params)
-            columns = [column[0] for column in cursor.description]
-            learners = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        coach_email = normalise(request.user.email) if role == "coach" else ""
+        learners = [] if role == "coach" and not coach_email else read_roster(coach_email)
+        if not learners:
+            return Response({"groups": []}, headers={"Cache-Control": "no-store"})
         with connections["default"].cursor() as cursor:
             cursor.execute("SELECT case_owner_id, case_owner, students FROM public.coaches_data")
             coaches = [dict(zip(["case_owner_id", "case_owner", "students"], row))

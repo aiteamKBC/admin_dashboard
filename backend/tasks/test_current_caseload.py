@@ -62,7 +62,8 @@ class CurrentCaseloadTests(SimpleTestCase):
 
     def test_current_owner_controls_report_access(self):
         old = Monitoring(id=123, learner_email="student@example.com", coach_email="old@example.com")
-        with patch("tasks.current_caseload.read_roster", return_value=[self.member()]):
+        with patch("tasks.current_caseload.read_roster", return_value=[self.member()]), \
+             patch("tasks.views.read_roster", return_value=[self.member()]):
             self.assertEqual(current_assignment(old)["coach_email"], "new@example.com")
             with patch("tasks.views.WellbeingSafeguardingMonitoringSystem.objects") as objects:
                 objects.using.return_value.filter.return_value.first.return_value = old

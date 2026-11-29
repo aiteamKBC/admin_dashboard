@@ -247,3 +247,21 @@ class InclusionTicketTests(TestCase):
             self.call(views.archive_onboarding_report, "post", report_id=report["id"])
             self.assertEqual(self.call(views.onboarding_reports_list).data["total"], 0)
             self.assertEqual(self.call(views.onboarding_reports_list, data={"archived": "1"}).data["total"], 1)
+
+    def test_qa_cannot_list_or_open_tickets_outside_active_roster(self):
+        report = self.create()
+        excluded = InclusionTicket.objects.using("wellbeing").create(
+            learner_email="student@example.com", roster_learner_id="211",
+            subject="Test record", details="Excluded learner", category="Technology",
+            risk_level="High", created_by=self.user.email,
+        )
+        self.user.profile.role = "qa"
+        source_query = MagicMock()
+        for method in ("filter", "only", "annotate", "order_by"):
+            getattr(source_query, method).return_value = source_query
+        source_query.values.return_value = []
+        with patch("tasks.views._exclude_inclusion_internal_org", return_value=source_query):
+            response = self.call(views.onboarding_reports_list)
+        self.assertEqual([row["id"] for row in response.data["reports"]], [report["id"]])
+        self.assertEqual(self.call(views.onboarding_report_detail, report_id=str(excluded.id)).status_code, 404)
+        self.assertTrue(InclusionTicket.objects.using("wellbeing").filter(pk=excluded.pk).exists())

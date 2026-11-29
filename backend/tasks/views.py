@@ -23,8 +23,12 @@ import requests
 from datetime import datetime
 from rest_framework.decorators import api_view, permission_classes
 from django.db import connections, DatabaseError, IntegrityError, transaction
-from .current_caseload import current_monitoring_rows, current_assignment, SUMMARY_FIELDS, inclusion_assignment_index, inclusion_assignment, read_roster
-from django.db.models import Case, IntegerField, Q, Value, When
+from .current_caseload import (
+    current_monitoring_rows, current_assignment, SUMMARY_FIELDS,
+    inclusion_assignment_index, inclusion_assignment, filter_inclusion_queryset,
+    read_roster, count_active_learners, active_roster_filter,
+)
+from django.db.models import Case, IntegerField, JSONField, Q, Value, When
 from django.db.models.expressions import RawSQL
 from django.db.models.functions import Lower, Trim
 
@@ -472,9 +476,6 @@ def map_urgency_to_risk(value, safeguarding_flag=False):
 
 CLOSED_TICKET_STATUSES = {"closed", "outcome recorded"}
 
-# Learner program status counted in active caseloads
-ACTIVE_PROGRAM_STATUS = "Active"
-
 HIDDEN_COACH_OPTION_LABELS = {
     "admin", "admin rewan", "coach demo", "omar ham", "marwa mahmoud",
     "default owner", "demo admin", "enrolment team", "test coach",
@@ -485,48 +486,6 @@ HIDDEN_COACH_OPTION_LABELS = {
 def is_active_ticket_status(value):
     value = (value or "").strip().lower()
     return value not in CLOSED_TICKET_STATUSES
-
-
-def get_aptem_active_learner_count(coach_email=""):
-    try:
-        sql = '''
-            select count(*)
-            from public.kbc_users_data
-            where "Program-Status" = %s
-        '''
-        params = [ACTIVE_PROGRAM_STATUS]
-        normalized_coach_email = (coach_email or "").strip().lower()
-        if normalized_coach_email:
-            sql += ' and lower(trim("OwnerEmail")) = %s'
-            params.append(normalized_coach_email)
-
-        with connections["default"].cursor() as cursor:
-            cursor.execute(sql, params)
-            row = cursor.fetchone()
-            return int((row or [0])[0] or 0)
-    except Exception:
-        return None
-
-
-def get_aptem_active_learner_ids(coach_email=""):
-    try:
-        sql = '''
-            select "ID"
-            from public.kbc_users_data
-            where "Program-Status" = %s
-              and "ID" is not null
-        '''
-        params = [ACTIVE_PROGRAM_STATUS]
-        normalized_coach_email = (coach_email or "").strip().lower()
-        if normalized_coach_email:
-            sql += ' and lower(trim("OwnerEmail")) = %s'
-            params.append(normalized_coach_email)
-
-        with connections["default"].cursor() as cursor:
-            cursor.execute(sql, params)
-            return [int(row[0]) for row in cursor.fetchall() if row and row[0] is not None]
-    except Exception:
-        return None
 
 
 def _learner_coach_snapshot(learner):
@@ -576,7 +535,7 @@ def _aptem_coach_snapshots_by_learner_ids(learner_ids):
                     where "ID" in ({placeholders})
                     order by "ID", case when "Program-Status" = %s then 0 else 1 end
                 ''',
-                [*ids, ACTIVE_PROGRAM_STATUS],
+                [*ids, "Active"],
             )
             rows = cursor.fetchall()
     except Exception:
@@ -850,8 +809,6 @@ def _legacy_ticket_learner_filter(coach_email):
 
 def _support_ticket_coach_filter(coach_email):
     coach_email = (coach_email or "").strip().lower()
-    if not coach_email:
-        return Q(pk__in=[])
     learners = current_monitoring_rows(coach_email, fields=("id", "learner_email"))
     ids = [row.id for row in learners if row.id > 0]
     emails = [(row.learner_email or "").strip().lower() for row in learners if row.learner_email]
@@ -938,17 +895,18 @@ def _title_from_local_part(value: str) -> str:
 def coach_options(request):
     rows = []
     try:
+        active_where, active_params = active_roster_filter()
         with connections["learners"].cursor() as cursor:
             cursor.execute(
-                '''
+                f'''
                     select
                         coalesce(min(nullif(trim(coach_name), '')), '') as coach_name,
                         lower(trim(coach_email)) as coach_email
                     from "Learner"."learners"
-                    where coach_email is not null
+                    where {active_where} and coach_email is not null
                       and trim(coach_email) <> ''
                     group by lower(trim(coach_email))
-                ''',
+                ''', active_params,
             )
             rows = [
                 {"coach_name": row[0] or "", "coach_email": row[1] or ""}
@@ -1018,6 +976,7 @@ def empty_coach_wellbeing_response():
     return {
         "summary": {
             "caseload": 0,
+            "activeLearners": 0,
             "atRisk": 0,
             "nonResponders": 0,
             "openTickets": 0,
@@ -1571,6 +1530,50 @@ def _question_map_for_submissions(submissions):
     return {int(q.id): q for q in questions}
 
 
+# Only trigger answers affect a ticket's risk/details. Retain legacy JSON strings
+# and unusual question IDs for the existing tolerant Python parser.
+_TICKET_SUBMISSION_SQL = """
+    CASE WHEN jsonb_typeof(submission_json::jsonb) = 'object'
+                   AND submission_json::jsonb <> '{}'::jsonb
+    THEN jsonb_build_object('answers', (
+        SELECT coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+            'question_id', answer->'question_id',
+            'raw_answer', answer->'raw_answer', 'score', answer->'score',
+            'answer', answer->'answer', 'normalized_score', answer->'normalized_score',
+            'risk_score', answer->'risk_score', 'question_text', answer->'question_text',
+            'question_code', answer->'question_code', 'question', answer->'question',
+            'text', answer->'text', 'trigger_note', answer->'trigger_note'
+        )) ORDER BY position), '[]'::jsonb)
+        FROM jsonb_array_elements(CASE
+            WHEN jsonb_typeof(submission_json::jsonb->'answers') = 'array'
+            THEN submission_json::jsonb->'answers' ELSE '[]'::jsonb END)
+            WITH ORDINALITY AS entries(answer, position)
+        WHERE answer->>'question_id' = ANY(%s)
+           OR coalesce(answer->>'question_id', '') !~ '^[1-9][0-9]*$'
+    )) ELSE submission_json::jsonb END
+"""
+
+
+def _load_ticket_risk_inputs(records):
+    """One bounded read for automatic tickets; never fetch whole survey histories."""
+    if not records:
+        return {}
+    question_map = _active_question_map()
+    trigger_ids = [str(key) for key, question in question_map.items() if question.is_trigger]
+    for record in records.values():
+        record.submission_json = None
+        record.triggered_questions = None
+    inputs = (WellbeingSafeguardingMonitoringSystem.objects.using("wellbeing")
+              .filter(id__in=list(records)).annotate(
+                  ticket_submission=RawSQL(_TICKET_SUBMISSION_SQL, [trigger_ids], output_field=JSONField()))
+              .values("id", "ticket_submission", "triggered_questions"))
+    for item in inputs:
+        record = records[item["id"]]
+        record.submission_json = item["ticket_submission"]
+        record.triggered_questions = item["triggered_questions"]
+    return question_map
+
+
 def _clear_onboarding_reports_cache():
     _ONBOARDING_REPORTS_LIST_CACHE.clear()
 
@@ -1877,7 +1880,10 @@ def create_support_ticket(request):
     if not learner:
         return Response({"detail": "Learner not found"}, status=status.HTTP_404_NOT_FOUND)
 
-    coach_snapshot = _learner_coach_snapshot(learner)
+    members = read_roster(learner_email=learner.learner_email or "", aptem_id=learner.id)
+    if not members:
+        return Response({"detail": "Learner is not in the active caseload."}, status=404)
+    coach_snapshot = current_assignment(learner, roster=members)
 
     if role == "coach":
         request_coach_email = (getattr(user, "email", "") or "").strip().lower()
@@ -2028,9 +2034,12 @@ def _check_learner_access(request, learner_id):
     if not learner:
         return None, Response({"detail": "Learner not found"}, status=status.HTTP_404_NOT_FOUND)
 
+    members = read_roster(learner_email=learner.learner_email or "", aptem_id=learner.id)
+    if not members:
+        return None, Response({"detail": "Learner is not in the active caseload."}, status=404)
     if role == "coach":
         coach_email = (getattr(user, "email", "") or "").strip().lower()
-        learner_coach_email = _learner_coach_snapshot(learner)["coach_email"]
+        learner_coach_email = current_assignment(learner, roster=members)["coach_email"]
         if not coach_email or coach_email != learner_coach_email:
             return None, Response({"detail": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
 
@@ -2280,9 +2289,10 @@ def coach_wellbeing_dashboard(request):
             requested_coach_email, fields=SUMMARY_FIELDS if compact else None,
             compact_history=compact,
         )
+        active_learner_count = count_active_learners(requested_coach_email)
     except DatabaseError:
         return Response({"detail": "Current caseload is temporarily unavailable."}, status=503)
-    active_caseload = len(current_rows)
+    caseload_count = len(current_rows)
 
     monitoring_fields = [
         "id",
@@ -2476,7 +2486,8 @@ def coach_wellbeing_dashboard(request):
 
         data = {
             "summary": {
-                "caseload": active_caseload if active_caseload is not None else caseload,
+                "caseload": caseload_count,
+                "activeLearners": active_learner_count,
                 "atRisk": at_risk,
                 "greenRisk": green_risk,
                 "nonResponders": non_responders,
@@ -2898,7 +2909,8 @@ def coach_wellbeing_dashboard(request):
 
     data = {
         "summary": {
-            "caseload": active_caseload if active_caseload is not None else caseload,
+            "caseload": caseload_count,
+            "activeLearners": active_learner_count,
             "atRisk": at_risk,
             "greenRisk": green_risk,
             "nonResponders": non_responders,
@@ -3080,7 +3092,14 @@ def support_tickets_list(request):
     if role not in ["qa", "coach"]:
         return Response({"detail": "Forbidden"}, status=status.HTTP_403_FORBIDDEN)
 
-    base_qs = SupportTicket.objects.using("wellbeing").filter(is_archived__in=[False, None])
+    # Attachments can contain large data URLs; the list only needs their count.
+    base_qs = (SupportTicket.objects.using("wellbeing")
+               .filter(is_archived__in=[False, None]).defer("evidence")
+               .annotate(evidence_count_db=RawSQL(
+                   "CASE WHEN jsonb_typeof(evidence::jsonb) = 'array' "
+                   "THEN jsonb_array_length(evidence::jsonb) ELSE 0 END", [],
+                   output_field=IntegerField(),
+               )))
 
     coach_email_filter = (request.query_params.get("coach_email") or "").strip().lower()
     cache_key = (
@@ -3101,9 +3120,7 @@ def support_tickets_list(request):
         else:
             qs = qs.none()
     else:
-        # QA sees all tickets (admin-level). Optional filter by coach_email from query params.
-        if coach_email_filter:
-            qs = qs.filter(_support_ticket_coach_filter(coach_email_filter))
+        qs = qs.filter(_support_ticket_coach_filter(coach_email_filter))
 
     rows = list(qs)
     rows_by_id = {row.id: row for row in rows}
@@ -3136,8 +3153,6 @@ def support_tickets_list(request):
                 "total_score",
                 "safeguarding_vulnerability_score",
                 "trigger_count",
-                "submission_json",
-                "triggered_questions",
             )
             .filter(monitoring_filter)
         )
@@ -3152,7 +3167,7 @@ def support_tickets_list(request):
         if email and email not in monitoring_by_email:
             monitoring_by_email[email] = item
 
-    auto_submission_payloads = []
+    auto_records = {}
     for row in rows:
         row_learner_record = monitoring_by_id.get(getattr(row, "wellbeing_record_id", None))
         if not row_learner_record:
@@ -3161,10 +3176,9 @@ def support_tickets_list(request):
         if (
             row_learner_record
             and row_details.startswith("Auto-generated ticket from wellbeing survey.")
-            and getattr(row_learner_record, "submission_json", None)
         ):
-            auto_submission_payloads.append(getattr(row_learner_record, "submission_json", None))
-    auto_question_map = _question_map_for_submissions(auto_submission_payloads)
+            auto_records[row_learner_record.id] = row_learner_record
+    auto_question_map = _load_ticket_risk_inputs(auto_records)
 
     tickets = []
     total = 0
@@ -3294,7 +3308,7 @@ def support_tickets_list(request):
             "notes": [],
             "evidence": [],
             "notesCount": _ticket_case_note_count(getattr(row, "notes", None)),
-            "evidenceCount": len(_ensure_list(getattr(row, "evidence", None))),
+            "evidenceCount": row.evidence_count_db,
             "assignedOwner": (getattr(row, "assigned_owner", "") or "").strip(),
         })
 
@@ -3471,8 +3485,7 @@ def archived_tickets_list(request):
         qs = qs.filter(_support_ticket_coach_filter(coach_email)) if coach_email else qs.none()
     else:
         coach_email_filter = (request.query_params.get("coach_email") or "").strip().lower()
-        if coach_email_filter:
-            qs = qs.filter(_support_ticket_coach_filter(coach_email_filter))
+        qs = qs.filter(_support_ticket_coach_filter(coach_email_filter))
 
     tickets = []
     for row in qs:
@@ -4376,6 +4389,7 @@ def onboarding_reports_list(request):
         else:
             base_qs = base_qs.filter(is_archived__in=[False, None])
         assignment_index = inclusion_assignment_index()
+        base_qs = filter_inclusion_queryset(base_qs, assignment_index)
         assignments = {
             str(row["id"]): inclusion_assignment(row, assignment_index)
             for row in base_qs.values("id", "learner_id", "learner_email", "academic_email", "previous_emails")
@@ -4465,7 +4479,10 @@ def onboarding_reports_list(request):
                 r = {**r, **owner}
             rows.append(_serialize_onboarding_report_summary(r))
 
-        tickets = InclusionTicket.objects.using("wellbeing").filter(is_archived=show_archived)
+        tickets = filter_inclusion_queryset(
+            InclusionTicket.objects.using("wellbeing").filter(is_archived=show_archived),
+            assignment_index, manual=True,
+        )
         for ticket in tickets:
             owner = inclusion_assignment(ticket, assignment_index)
             if coach_email_filter and (not owner or owner["coach_email"] != coach_email_filter):
@@ -4640,7 +4657,14 @@ def _check_onboarding_report_access(request, report_id: str, only_fields=None):
             return None, Response({"detail": "Not found"}, status=status.HTTP_404_NOT_FOUND)
     if _is_excluded_inclusion_org(getattr(report, "organization_name", "")):
         return None, Response({"detail": "Not found"}, status=status.HTTP_404_NOT_FOUND)
-    owner = inclusion_assignment(report, inclusion_assignment_index())
+    assignment_index = inclusion_assignment_index()
+    is_manual = isinstance(report, InclusionTicket)
+    model = InclusionTicket if is_manual else LearnerInclusivenessReport
+    if not filter_inclusion_queryset(
+        model.objects.using("wellbeing").filter(pk=report.pk), assignment_index, manual=is_manual,
+    ).exists():
+        return None, Response({"detail": "Learner is not in the active caseload."}, status=404)
+    owner = inclusion_assignment(report, assignment_index)
     if role == "coach":
         coach_email = (getattr(request.user, "email", "") or "").strip().lower()
         if not coach_email or not owner or coach_email != owner["coach_email"]:
