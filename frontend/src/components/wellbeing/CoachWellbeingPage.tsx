@@ -122,7 +122,7 @@ function calculateTicketSummaryFromRows(
 ): SupportTicketsResponse["summary"] {
   const closedVals = tickets
     .filter((ticket) => CLOSED_TICKET_STATUSES.has(String(ticket.status).toLowerCase()))
-    .map((ticket) => Number(ticket.daysToClose ?? ticket.daysOpen ?? 0))
+    .map((ticket) => Number(ticketDisplayDays(ticket)))
     .filter((days) => Number.isFinite(days) && days >= 0);
 
   const avgCloseDays = closedVals.length > 0
@@ -145,6 +145,13 @@ const CLOSED_TICKET_STATUSES = new Set(["closed", "outcome recorded"]);
 
 function isActiveTicketStatus(status: string | undefined | null) {
   return !CLOSED_TICKET_STATUSES.has(String(status || "").trim().toLowerCase());
+}
+
+function ticketDisplayDays(ticket: SupportTicketRow) {
+  // A saved closing duration (including zero) must not hide an open ticket's age.
+  return isActiveTicketStatus(ticket.status)
+    ? ticket.daysOpen ?? 0
+    : ticket.daysToClose ?? ticket.daysOpen ?? 0;
 }
 
 function ticketMatchesTextSearch(ticket: SupportTicketRow, query: string) {
@@ -3473,7 +3480,7 @@ function exportTicketsToExcel(tickets: SupportTicketRow[], coachLabel?: string) 
     "Created By": t.createdBy || "-",
     "Source": t.source || "-",
     "Status": t.status,
-    "Days Open": t.daysToClose ?? t.daysOpen ?? 0,
+    "Days Open": ticketDisplayDays(t),
     "Subject": t.subject || "",
     "Details": t.details || "",
   }));
@@ -4434,7 +4441,7 @@ async function exportTicketsToPDF(tickets: SupportTicketRow[], summary?: Support
         pdfText(cap(t.status || "-")),
         pdfText(formatTicketDate(t.createdAt)),
         pdfText(t.closedAt ? formatTicketDate(t.closedAt) : "-"),
-        String(t.daysToClose ?? t.daysOpen ?? 0),
+        String(ticketDisplayDays(t)),
         pdfText(cap(t.urgency || "-")),
         pdfText(t.subject),
         rawNotes,
@@ -4989,7 +4996,7 @@ function TicketDetailPanel({
                 <div className="rounded-xl border border-[#ECE7F7] p-3">
                   <div className="text-[10px] font-medium text-[#7B6D9B]">Days Open</div>
                   <div className="mt-1 text-sm font-medium text-[#241453]">
-                    {ticket.daysToClose ?? ticket.daysOpen ?? 0}
+                    {ticketDisplayDays(ticket)}
                   </div>
                 </div>
                 <div className="rounded-xl border border-[#ECE7F7] p-3">
@@ -5862,7 +5869,7 @@ function TicketsManagementView({
       if (key === "createdBy") return sortText(ticket.createdBy);
       if (key === "status") return sortText(ticketStatusLabel(ticket.status) || ticket.status);
       if (key === "owner") return sortText(ticket.assignedOwner);
-      if (key === "days") return sortNumber(ticket.daysToClose ?? ticket.daysOpen ?? 0);
+      if (key === "days") return sortNumber(ticketDisplayDays(ticket));
       if (key === "notes") return sortNumber(ticket.notesCount ?? ticket.notes?.length ?? 0);
       return sortNumber(ticket.evidenceCount ?? ticket.evidence?.length ?? 0);
     };
@@ -6345,7 +6352,7 @@ function TicketsManagementView({
                         <AssignedOwnerCell ticket={item} />
                       </td>
 
-                      <td className="px-5 py-4 text-[#241453]">{item.daysToClose ?? item.daysOpen ?? 0}</td>
+                      <td className="px-5 py-4 text-[#241453]">{ticketDisplayDays(item)}</td>
 
                       <td className="px-5 py-4">
                         {(item.notesCount ?? item.notes?.length ?? 0) > 0 ? (
@@ -6647,7 +6654,7 @@ function DashboardTicketsTable({
       if (key === "created") return sortDate(ticket.createdAt);
       if (key === "status") return sortText(ticketStatusLabel(ticket.status) || ticket.status);
       if (key === "owner") return sortText(ticket.assignedOwner);
-      return sortNumber(ticket.daysToClose ?? ticket.daysOpen ?? 0);
+      return sortNumber(ticketDisplayDays(ticket));
     };
     return [...tickets].sort((a, b) => compareValues(valueFor(a, sortConfig.key), valueFor(b, sortConfig.key), sortConfig.direction));
   }, [tickets, sortConfig]);
@@ -6713,7 +6720,7 @@ function DashboardTicketsTable({
                     </span>
                   </td>
                   <td className="px-4 py-3 text-[#241453]">{ticket.assignedOwner || "-"}</td>
-                  <td className="px-4 py-3 tabular-nums text-[#241453]">{ticket.daysToClose ?? ticket.daysOpen ?? 0}</td>
+                  <td className="px-4 py-3 tabular-nums text-[#241453]">{ticketDisplayDays(ticket)}</td>
                   <td className="sticky right-0 z-[6] min-w-[112px] border-l border-[#EEE8F8] bg-white px-4 py-3 last:pr-5 shadow-[-10px_0_16px_-16px_rgba(36,20,83,0.45)]">
                     <button
                       type="button"
